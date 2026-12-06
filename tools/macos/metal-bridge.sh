@@ -50,6 +50,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <objc/message.h>
 #include <stdlib.h>
@@ -155,6 +156,39 @@ static u64 file_size_bytes(NSString *path)
     return (stat(path.UTF8String, &st) == 0 && st.st_size > 0) ? (u64)st.st_size : 0;
 }
 
+// MACBOX_METAL_ARCHIVE_SEAL (default 1): a shard whose serialization failed
+// gets a `.sealed` marker beside it. It is still read for hits, but never
+// reopened as a write shard: reopened, it fails again on the same pipeline
+// at every launch, and nothing new of its kind is ever saved.
+static int archive_seal_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("MACBOX_METAL_ARCHIVE_SEAL");
+        on = !(v && v[0] == '0' && v[1] == '\0');
+    }
+    return on;
+}
+
+static int archive_sealed(NSString *path)
+{
+    if (!path || !archive_seal_on()) return 0;
+    struct stat st;
+    return lstat([path stringByAppendingString:@".sealed"].fileSystemRepresentation, &st) == 0;
+}
+
+// The shard of `kind` to write from `idx` on: the first one not sealed and
+// under the size limit (the last shard if every one is).
+static int archive_next_write_shard(int kind, int idx)
+{
+    while (idx < ARCHIVE_MAX_SHARDS) {
+        NSString *p = archive_shard_path(kind, idx);
+        if (!archive_sealed(p) && file_size_bytes(p) < ARCHIVE_SHARD_MAX_BYTES) break;
+        idx++;
+    }
+    return idx;
+}
+
 // Find the existing prefix before creating a cache path. Inspect its real
 // ancestors so a symlink cannot redirect a cache write into a source tree.
 static BOOL external_cache_path(NSString *path)
@@ -237,10 +271,10 @@ static void init_cache(const char *raw)
         }
         if (last_existing < 0) {
             write_shard_idx[kind] = 0;
-        } else if (last_size < ARCHIVE_SHARD_MAX_BYTES) {
+        } else if (last_size < ARCHIVE_SHARD_MAX_BYTES && !archive_sealed(archive_shard_path(kind, last_existing))) {
             write_shard_idx[kind] = last_existing;
         } else if (last_existing < ARCHIVE_MAX_SHARDS) {
-            write_shard_idx[kind] = last_existing + 1;
+            write_shard_idx[kind] = archive_next_write_shard(kind, last_existing + 1);
         } else {
             write_shard_idx[kind] = ARCHIVE_MAX_SHARDS;
         }
@@ -257,7 +291,7 @@ static void ensure_write_archive_on_queue(int kind)
     MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
     NSError *err = nil;
     u64 sz = file_size_bytes(write_archive_path[kind]);
-    if (sz > 0 && sz < ARCHIVE_SHARD_MAX_BYTES) {
+    if (sz > 0 && sz < ARCHIVE_SHARD_MAX_BYTES && !archive_sealed(write_archive_path[kind])) {
         bd.url = [NSURL fileURLWithPath:write_archive_path[kind]];
         write_archive[kind] = [device newBinaryArchiveWithDescriptor:bd error:&err];
     }
@@ -287,14 +321,33 @@ static void save_archive_kind_on_queue(int kind)
         if (is_transient_compiler_error(err)) {
             atomic_fetch_add(&archive_dirty_count[kind], dirty);
         } else {
-            // Reset a poisoned write archive so future pipelines still serialize cleanly.
+            // Reset a poisoned write archive so future pipelines still serialize cleanly,
+            // and seal it so the next launch does not reopen it for writing.
+            NSString *poisoned = write_archive_path[kind];
             write_archive[kind] = nil;
             write_archive_loaded[kind] = 0;
+            if (archive_seal_on()) {
+                NSString *marker = [poisoned stringByAppendingString:@".sealed"];
+                int fd = external_cache_path(marker) ? open(marker.fileSystemRepresentation, O_CREAT | O_WRONLY, 0644) : -1;
+                if (fd >= 0) close(fd);
+            }
             if (write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
-                write_shard_idx[kind]++;
+                write_shard_idx[kind] = archive_seal_on() ? archive_next_write_shard(kind, write_shard_idx[kind] + 1)
+                                                          : write_shard_idx[kind] + 1;
                 write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
             }
+            if (archive_seal_on())
+                fprintf(stderr, "macbox_metal: binary archive %s sealed after a serialization failure; new pipelines of its kind go to %s\n",
+                        poisoned.lastPathComponent.UTF8String ?: "?", write_archive_path[kind].lastPathComponent.UTF8String ?: "?");
         }
+        return;
+    }
+    // A save reported as done can leave no file (seen as the process exits):
+    // keep the shard as it is and save these pipelines again later.
+    if (file_size_bytes(tmp) == 0) {
+        archive_warn(&archive_save_failures, "serialization (no file written)", write_archive_path[kind], "will retry");
+        unlink(tmp.UTF8String);
+        atomic_fetch_add(&archive_dirty_count[kind], dirty);
         return;
     }
     if (rename(tmp.UTF8String, write_archive_path[kind].UTF8String) != 0) {
@@ -304,7 +357,8 @@ static void save_archive_kind_on_queue(int kind)
     }
     atomic_fetch_add(&archive_shards_written, 1);
     if (file_size_bytes(write_archive_path[kind]) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
-        write_shard_idx[kind]++;
+        write_shard_idx[kind] = archive_seal_on() ? archive_next_write_shard(kind, write_shard_idx[kind] + 1)
+                                                  : write_shard_idx[kind] + 1;
         write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
         MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
         write_archive[kind] = [device newBinaryArchiveWithDescriptor:bd error:&err];
